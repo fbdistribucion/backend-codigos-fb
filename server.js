@@ -9,6 +9,7 @@ app.use(cors());
 app.use(express.json());
 
 const ACCOUNTS = {
+  "ffbdistribuciones@gmail.com": process.env.GMAIL_APP_PASSWORD || process.env.APP_PASSWORD,
   "facundobservicios@gmail.com": process.env.PASS_FACUNDO,
   "nahiaraservicios@gmail.com": process.env.PASS_NAHIARA,
   "bligeguneysu0@gmail.com": process.env.PASS_BLIGE,
@@ -22,15 +23,11 @@ function extractVerificationCode(subject, body) {
   const keywordRegex =
     /(?:c[oó]digo|code|verificaci[oó]n|verification|pin|otp|seguridad|security|acceso|clave|token)[^\d]{0,35}\b(\d{4,6})\b/i;
   const keywordMatch = fullText.match(keywordRegex);
-  if (keywordMatch) {
-    return keywordMatch[1];
-  }
+  if (keywordMatch) return keywordMatch[1];
 
   // 2. Prioridad media: código de 4 a 6 dígitos en el asunto
   const subjectMatch = subject.match(/\b(\d{4,6})\b/);
-  if (subjectMatch) {
-    return subjectMatch[1];
-  }
+  if (subjectMatch) return subjectMatch[1];
 
   // 3. Respaldo: primer número de 4 a 6 dígitos en el cuerpo (ignorando años 2020-2029)
   const allMatches = cleanBody.match(/\b\d{4,6}\b/g) || [];
@@ -38,15 +35,12 @@ function extractVerificationCode(subject, body) {
   return validCode || null;
 }
 
-async function getLatestCodeFromGmail(email, appPassword) {
+async function checkRecentCode(email, appPassword, maxAgeMinutes = 10) {
   const client = new ImapFlow({
     host: "imap.gmail.com",
     port: 993,
     secure: true,
-    auth: {
-      user: email,
-      pass: appPassword,
-    },
+    auth: { user: email, pass: appPassword },
     logger: false,
   });
 
@@ -57,8 +51,7 @@ async function getLatestCodeFromGmail(email, appPassword) {
     const totalMessages = client.mailbox.exists;
     if (totalMessages === 0) return null;
 
-    // Revisa los últimos 6 correos, del más reciente al más antiguo
-    const startSeq = Math.max(1, totalMessages - 5);
+    const startSeq = Math.max(1, totalMessages - 4);
     const messages = [];
 
     for await (const msg of client.fetch(`${startSeq}:*`, {
@@ -69,8 +62,12 @@ async function getLatestCodeFromGmail(email, appPassword) {
     }
 
     messages.reverse();
+    const cutoffTime = Date.now() - maxAgeMinutes * 60 * 1000;
 
     for (const msg of messages) {
+      const msgDate = msg.envelope?.date ? new Date(msg.envelope.date).getTime() : 0;
+      if (msgDate && msgDate < cutoffTime) continue;
+
       const subject = msg.envelope?.subject || "";
       const rawBody = msg.source ? msg.source.toString("utf8") : "";
       const code = extractVerificationCode(subject, rawBody);
@@ -80,7 +77,6 @@ async function getLatestCodeFromGmail(email, appPassword) {
           code,
           subject,
           from: msg.envelope?.from?.[0]?.address || "Desconocido",
-          date: msg.envelope?.date,
         };
       }
     }
@@ -96,45 +92,75 @@ app.get("/", (req, res) => {
   res.send("Backend FB Distribucion activo");
 });
 
-app.post("/api/get-code", async (req, res) => {
-  const email = String(req.body?.email || "").trim().toLowerCase();
+app.get("/api/watch-code", async (req, res) => {
+  const email = String(req.query?.email || "").trim().toLowerCase();
+
+  res.setHeader("Content-Type", "text/event-stream");
+  res.setHeader("Cache-Control", "no-cache");
+  res.setHeader("Connection", "keep-alive");
+  res.flushHeaders();
+
+  const sendEvent = (event, data) => {
+    res.write(`event: ${event}\n`);
+    res.write(`data: ${JSON.stringify(data)}\n\n`);
+  };
 
   if (!email || !ACCOUNTS.hasOwnProperty(email)) {
-    return res.status(400).json({
-      error: "Correo no registrado en el sistema.",
+    sendEvent("timeout", {
+      message: "Este correo no está habilitado en el sistema.",
     });
+    return res.end();
   }
 
   const appPassword = ACCOUNTS[email];
   if (!appPassword) {
-    return res.status(500).json({
-      error: `Falta configurar la Contraseña de Aplicación para ${email} en Render.`,
+    sendEvent("timeout", {
+      message: `Falta configurar la contraseña de ${email} en Render.`,
     });
+    return res.end();
   }
 
-  try {
-    const result = await getLatestCodeFromGmail(email, appPassword);
+  let closed = false;
+  req.on("close", () => {
+    closed = true;
+  });
 
-    if (!result) {
-      return res.status(404).json({
-        ok: false,
-        message: "No se encontraron códigos recientes de 4 a 6 dígitos.",
+  sendEvent("status", {
+    message: `Revisando bandeja de ${email}...`,
+  });
+
+  const maxAttempts = 24;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    if (closed) return;
+
+    try {
+      const found = await checkRecentCode(email, appPassword, 10);
+      if (found) {
+        sendEvent("code", {
+          code: found.code,
+          subject: found.subject,
+          from: found.from,
+        });
+        return res.end();
+      }
+    } catch (err) {
+      console.error(`Error leyendo ${email}:`, err.message);
+      sendEvent("timeout", {
+        message: "Error al conectar con Gmail. Revisá IMAP y la contraseña en Render.",
       });
+      return res.end();
     }
 
-    return res.json({
-      ok: true,
-      email,
-      code: result.code,
-      subject: result.subject,
-      from: result.from,
-      date: result.date,
+    if (attempt < maxAttempts && !closed) {
+      await new Promise((resolve) => setTimeout(resolve, 5000));
+    }
+  }
+
+  if (!closed) {
+    sendEvent("timeout", {
+      message: "No llegó ningún código en los últimos 2 minutos. Intentá de nuevo.",
     });
-  } catch (err) {
-    console.error(`Error leyendo ${email}:`, err.message);
-    return res.status(500).json({
-      error: "No se pudo leer el correo. Revisá IMAP y la Contraseña de Aplicación en Render.",
-    });
+    res.end();
   }
 });
 
