@@ -86,4 +86,136 @@ async function searchFolderForCode(client, folderName, cutoffTime) {
 
     for (const msg of messages) {
       const msgDate = msg.envelope?.date ? new Date(msg.envelope.date).getTime() : 0;
-      if (msg
+      if (msgDate && msgDate < cutoffTime) continue;
+
+      const subject = msg.envelope?.subject || "";
+      const rawSource = msg.source ? msg.source.toString("utf8") : "";
+      const code = extractVerificationCode(subject, rawSource);
+
+      if (code) {
+        return {
+          code,
+          subject,
+          from: msg.envelope?.from?.[0]?.address || "Desconocido",
+          date: msgDate,
+        };
+      }
+    }
+
+    return null;
+  } finally {
+    if (lock) lock.release();
+  }
+}
+
+async function checkRecentCode(email, appPassword, maxAgeMinutes = 30) {
+  const client = new ImapFlow({
+    host: "imap.gmail.com",
+    port: 993,
+    secure: true,
+    auth: { user: email, pass: appPassword },
+    logger: false,
+  });
+
+  await client.connect();
+
+  try {
+    const cutoffTime = Date.now() - maxAgeMinutes * 60 * 1000;
+    const folders = ["[Gmail]/Todos", "[Gmail]/All Mail", "INBOX", "[Gmail]/Spam"];
+    let newestMatch = null;
+
+    for (const folder of folders) {
+      const match = await searchFolderForCode(client, folder, cutoffTime);
+      if (match && (!newestMatch || match.date > newestMatch.date)) {
+        newestMatch = match;
+      }
+      if (newestMatch && (folder === "[Gmail]/Todos" || folder === "[Gmail]/All Mail")) {
+        break;
+      }
+    }
+
+    return newestMatch;
+  } finally {
+    await client.logout();
+  }
+}
+
+app.get("/", (req, res) => {
+  res.send("Backend FB Distribucion activo");
+});
+
+app.get("/api/watch-code", async (req, res) => {
+  const email = String(req.query?.email || "").trim().toLowerCase();
+
+  res.setHeader("Content-Type", "text/event-stream");
+  res.setHeader("Cache-Control", "no-cache");
+  res.setHeader("Connection", "keep-alive");
+  res.flushHeaders();
+
+  const sendEvent = (event, data) => {
+    res.write(`event: ${event}\n`);
+    res.write(`data: ${JSON.stringify(data)}\n\n`);
+  };
+
+  if (!email || !ACCOUNTS.hasOwnProperty(email)) {
+    sendEvent("timeout", {
+      message: "Este correo no está habilitado en el sistema.",
+    });
+    return res.end();
+  }
+
+  const appPassword = ACCOUNTS[email];
+  if (!appPassword) {
+    sendEvent("timeout", {
+      message: `Falta configurar la contraseña de ${email} en Render.`,
+    });
+    return res.end();
+  }
+
+  let closed = false;
+  req.on("close", () => {
+    closed = true;
+  });
+
+  sendEvent("status", {
+    message: `Revisando bandeja de ${email}...`,
+  });
+
+  const maxAttempts = 24;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    if (closed) return;
+
+    try {
+      const found = await checkRecentCode(email, appPassword, 30);
+      if (found) {
+        sendEvent("code", {
+          code: found.code,
+          subject: found.subject,
+          from: found.from,
+        });
+        return res.end();
+      }
+    } catch (err) {
+      console.error(`Error leyendo ${email}:`, err.message);
+      sendEvent("timeout", {
+        message: `Error de Gmail en ${email}: ${err.message}`,
+      });
+      return res.end();
+    }
+
+    if (attempt < maxAttempts && !closed) {
+      await new Promise((resolve) => setTimeout(resolve, 5000));
+    }
+  }
+
+  if (!closed) {
+    sendEvent("timeout", {
+      message: "No llegó ningún código en los últimos 2 minutos. Intentá de nuevo.",
+    });
+    res.end();
+  }
+});
+
+app.listen(PORT, () => {
+  console.log(`Servidor escuchando en puerto ${PORT}`);
+});
