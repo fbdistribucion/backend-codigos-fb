@@ -19,6 +19,11 @@ const ACCOUNTS = {
     process.env.BLIGE_PASS || process.env.PASS_BLIGE,
 };
 
+// Cuenta configurada para extraer EXCLUSIVAMENTE 6 dígitos
+const SIX_DIGITS_ONLY = new Set([
+  "ffbdistribuciones@gmail.com",
+]);
+
 function decodeMimeBody(rawSource) {
   const splitIndex = rawSource.indexOf("\r\n\r\n");
   let body = splitIndex !== -1 ? rawSource.slice(splitIndex + 4) : rawSource;
@@ -43,24 +48,27 @@ function decodeMimeBody(rawSource) {
     .trim();
 }
 
-function extractVerificationCode(subject, rawSource) {
+function extractVerificationCode(subject, rawSource, onlySixDigits = false) {
   const cleanBody = decodeMimeBody(rawSource);
   const fullText = `${subject} ${cleanBody}`;
+  const pattern = onlySixDigits ? "\\d{6}" : "\\d{4,6}";
 
-  const keywordRegex =
-    /(?:c[oó]digo|code|verificaci[oó]n|verification|pin|otp|seguridad|security|acceso|clave|token|ingres[aá]|enter)[^\d]{0,45}\b(\d{4,6})\b/i;
+  const keywordRegex = new RegExp(
+    `(?:c[oó]digo|code|verificaci[oó]n|verification|pin|otp|seguridad|security|acceso|clave|token|ingres[aá]|enter)[^\\d]{0,45}\\b(${pattern})\\b`,
+    "i"
+  );
   const keywordMatch = fullText.match(keywordRegex);
   if (keywordMatch) return keywordMatch[1];
 
-  const subjectMatch = subject.match(/\b(\d{4,6})\b/);
+  const subjectMatch = subject.match(new RegExp(`\\b(${pattern})\\b`));
   if (subjectMatch) return subjectMatch[1];
 
-  const allMatches = cleanBody.match(/\b\d{4,6}\b/g) || [];
+  const allMatches = cleanBody.match(new RegExp(`\\b${pattern}\\b`, "g")) || [];
   const validCode = allMatches.find((num) => !/^202[0-9]$/.test(num));
   return validCode || null;
 }
 
-async function searchFolderForCode(client, folderName, cutoffTime) {
+async function searchFolderForCode(client, folderName, cutoffTime, onlySixDigits) {
   let lock;
   try {
     lock = await client.getMailboxLock(folderName);
@@ -90,7 +98,7 @@ async function searchFolderForCode(client, folderName, cutoffTime) {
 
       const subject = msg.envelope?.subject || "";
       const rawSource = msg.source ? msg.source.toString("utf8") : "";
-      const code = extractVerificationCode(subject, rawSource);
+      const code = extractVerificationCode(subject, rawSource, onlySixDigits);
 
       if (code) {
         return {
@@ -122,10 +130,11 @@ async function checkRecentCode(email, appPassword, maxAgeMinutes = 30) {
   try {
     const cutoffTime = Date.now() - maxAgeMinutes * 60 * 1000;
     const folders = ["[Gmail]/Todos", "[Gmail]/All Mail", "INBOX", "[Gmail]/Spam"];
+    const onlySixDigits = SIX_DIGITS_ONLY.has(email);
     let newestMatch = null;
 
     for (const folder of folders) {
-      const match = await searchFolderForCode(client, folder, cutoffTime);
+      const match = await searchFolderForCode(client, folder, cutoffTime, onlySixDigits);
       if (match && (!newestMatch || match.date > newestMatch.date)) {
         newestMatch = match;
       }
