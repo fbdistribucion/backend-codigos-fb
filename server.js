@@ -49,14 +49,13 @@ function decodeMimeBody(rawSource) {
 }
 
 function isYearLike(value) {
-  return /^202[0-9]$/.test(value);
+  return /^(?:19\d\d|20\d\d)$/.test(value);
 }
 
 function extractVerificationCode(subject, rawSource) {
   const cleanBody = decodeMimeBody(rawSource);
   const fullText = `${subject} ${cleanBody}`;
 
-  // Solo 4 o 6 dígitos exactos (nunca 5, 3 o 7+)
   const exactPattern = "(?:\\d{6}|\\d{4})";
   const boundaryPattern = `(?<!\\d)${exactPattern}(?!\\d)`;
 
@@ -232,8 +231,9 @@ app.get("/api/watch-code", async (req, res) => {
     try {
       const found = await checkRecentCode(email, appPassword, 30);
       if (found) {
+        const safeCode = found.code && !isYearLike(found.code) ? found.code : null;
         sendEvent("code", {
-          code: found.code,
+          code: safeCode,
           loginLink: found.loginLink,
           subject: found.subject,
           from: found.from,
