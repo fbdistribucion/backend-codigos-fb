@@ -235,7 +235,7 @@ app.get("/api/watch-code", async (req, res) => {
     if (closed) return;
 
     try {
-      const found = await checkRecentCode(email, appPassword, 30, linkOnly);
+      const found = await checkRecentCode(email, appPassword, 10, linkOnly);
       if (found) {
         const safeCode =
           linkOnly || !found.code || isYearLike(found.code) ? null : found.code;
