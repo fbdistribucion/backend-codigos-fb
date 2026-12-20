@@ -19,9 +19,6 @@ const ACCOUNTS = {
     process.env.BLIGE_PASS || process.env.PASS_BLIGE,
 };
 
-// Vacío para que todas las cuentas acepten SOLO 4 o 6 dígitos exactos
-const SIX_DIGITS_ONLY = new Set();
-
 function getRawDecodedHtml(rawSource) {
   const splitIndex = rawSource.indexOf("\r\n\r\n");
   let body = splitIndex !== -1 ? rawSource.slice(splitIndex + 4) : rawSource;
@@ -51,29 +48,36 @@ function decodeMimeBody(rawSource) {
     .trim();
 }
 
-function extractVerificationCode(subject, rawSource, onlySixDigits = false) {
+function isYearLike(value) {
+  return /^202[0-9]$/.test(value);
+}
+
+function extractVerificationCode(subject, rawSource) {
   const cleanBody = decodeMimeBody(rawSource);
   const fullText = `${subject} ${cleanBody}`;
 
-  const exactPattern = onlySixDigits ? "\\d{6}" : "(?:\\d{6}|\\d{4})";
+  // Solo 4 o 6 dígitos exactos (nunca 5, 3 o 7+)
+  const exactPattern = "(?:\\d{6}|\\d{4})";
   const boundaryPattern = `(?<!\\d)${exactPattern}(?!\\d)`;
 
   const keywordRegex = new RegExp(
     `(?:c[oó]digo|code|verificaci[oó]n|verification|pin|otp|seguridad|security|acceso|clave|token|ingres[aá]|enter)[^\\d]{0,45}${boundaryPattern}`,
     "i"
   );
-  const keywordMatch = fullText.match(keywordRegex);
-  if (keywordMatch) {
-    const codeMatch = keywordMatch[0].match(new RegExp(boundaryPattern));
-    if (codeMatch) return codeMatch[0];
+  const keywordMatches = fullText.match(new RegExp(keywordRegex.source, "gi")) || [];
+  for (const chunk of keywordMatches) {
+    const codeMatch = chunk.match(new RegExp(boundaryPattern));
+    if (codeMatch && !isYearLike(codeMatch[0])) {
+      return codeMatch[0];
+    }
   }
 
-  const subjectMatch = subject.match(new RegExp(boundaryPattern));
-  if (subjectMatch) return subjectMatch[0];
+  const subjectMatches = subject.match(new RegExp(boundaryPattern, "g")) || [];
+  const validSubjectCode = subjectMatches.find((num) => !isYearLike(num));
+  if (validSubjectCode) return validSubjectCode;
 
   const allMatches = cleanBody.match(new RegExp(boundaryPattern, "g")) || [];
-  const validCode = allMatches.find((num) => !/^202[0-9]$/.test(num));
-  return validCode || null;
+  return allMatches.find((num) => !isYearLike(num)) || null;
 }
 
 function extractClaudeLoginLink(fromAddress, subject, rawSource) {
@@ -96,7 +100,7 @@ function extractClaudeLoginLink(fromAddress, subject, rawSource) {
   return genericAuthMatch ? genericAuthMatch[0] : null;
 }
 
-async function searchFolderForCode(client, folderName, cutoffTime, onlySixDigits) {
+async function searchFolderForCode(client, folderName, cutoffTime) {
   let lock;
   try {
     lock = await client.getMailboxLock(folderName);
@@ -128,7 +132,7 @@ async function searchFolderForCode(client, folderName, cutoffTime, onlySixDigits
       const from = msg.envelope?.from?.[0]?.address || "Desconocido";
       const rawSource = msg.source ? msg.source.toString("utf8") : "";
 
-      const code = extractVerificationCode(subject, rawSource, onlySixDigits);
+      const code = extractVerificationCode(subject, rawSource);
       const loginLink = extractClaudeLoginLink(from, subject, rawSource);
 
       if (code || loginLink) {
@@ -162,11 +166,10 @@ async function checkRecentCode(email, appPassword, maxAgeMinutes = 30) {
   try {
     const cutoffTime = Date.now() - maxAgeMinutes * 60 * 1000;
     const folders = ["[Gmail]/Todos", "[Gmail]/All Mail", "INBOX", "[Gmail]/Spam"];
-    const onlySixDigits = SIX_DIGITS_ONLY.has(email);
     let newestMatch = null;
 
     for (const folder of folders) {
-      const match = await searchFolderForCode(client, folder, cutoffTime, onlySixDigits);
+      const match = await searchFolderForCode(client, folder, cutoffTime);
       if (match && (!newestMatch || match.date > newestMatch.date)) {
         newestMatch = match;
       }
