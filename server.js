@@ -19,12 +19,10 @@ const ACCOUNTS = {
     process.env.BLIGE_PASS || process.env.PASS_BLIGE,
 };
 
-// Cuenta configurada para extraer EXCLUSIVAMENTE 6 dígitos
-const SIX_DIGITS_ONLY = new Set([
-  "ffbdistribuciones@gmail.com",
-]);
+// Vacío para que todas las cuentas acepten SOLO 4 o 6 dígitos exactos
+const SIX_DIGITS_ONLY = new Set();
 
-function decodeMimeBody(rawSource) {
+function getRawDecodedHtml(rawSource) {
   const splitIndex = rawSource.indexOf("\r\n\r\n");
   let body = splitIndex !== -1 ? rawSource.slice(splitIndex + 4) : rawSource;
 
@@ -40,6 +38,11 @@ function decodeMimeBody(rawSource) {
     }
   });
 
+  return body;
+}
+
+function decodeMimeBody(rawSource) {
+  const body = getRawDecodedHtml(rawSource);
   return body
     .replace(/<style[\s\S]*?<\/style>/gi, " ")
     .replace(/<[^>]*>/g, " ")
@@ -51,21 +54,46 @@ function decodeMimeBody(rawSource) {
 function extractVerificationCode(subject, rawSource, onlySixDigits = false) {
   const cleanBody = decodeMimeBody(rawSource);
   const fullText = `${subject} ${cleanBody}`;
-  const pattern = onlySixDigits ? "\\d{6}" : "\\d{4,6}";
+
+  const exactPattern = onlySixDigits ? "\\d{6}" : "(?:\\d{6}|\\d{4})";
+  const boundaryPattern = `(?<!\\d)${exactPattern}(?!\\d)`;
 
   const keywordRegex = new RegExp(
-    `(?:c[oó]digo|code|verificaci[oó]n|verification|pin|otp|seguridad|security|acceso|clave|token|ingres[aá]|enter)[^\\d]{0,45}\\b(${pattern})\\b`,
+    `(?:c[oó]digo|code|verificaci[oó]n|verification|pin|otp|seguridad|security|acceso|clave|token|ingres[aá]|enter)[^\\d]{0,45}${boundaryPattern}`,
     "i"
   );
   const keywordMatch = fullText.match(keywordRegex);
-  if (keywordMatch) return keywordMatch[1];
+  if (keywordMatch) {
+    const codeMatch = keywordMatch[0].match(new RegExp(boundaryPattern));
+    if (codeMatch) return codeMatch[0];
+  }
 
-  const subjectMatch = subject.match(new RegExp(`\\b(${pattern})\\b`));
-  if (subjectMatch) return subjectMatch[1];
+  const subjectMatch = subject.match(new RegExp(boundaryPattern));
+  if (subjectMatch) return subjectMatch[0];
 
-  const allMatches = cleanBody.match(new RegExp(`\\b${pattern}\\b`, "g")) || [];
+  const allMatches = cleanBody.match(new RegExp(boundaryPattern, "g")) || [];
   const validCode = allMatches.find((num) => !/^202[0-9]$/.test(num));
   return validCode || null;
+}
+
+function extractClaudeLoginLink(fromAddress, subject, rawSource) {
+  const isClaude =
+    /anthropic|claude/i.test(fromAddress) ||
+    /claude|anthropic/i.test(subject);
+
+  if (!isClaude) return null;
+
+  const html = getRawDecodedHtml(rawSource).replace(/&amp;/gi, "&");
+
+  const claudeLinkMatch = html.match(
+    /https?:\/\/(?:[a-z0-9-]+\.)?claude\.ai\/(?:magic-link|login|api\/auth)[^\s"'<>]*/i
+  );
+  if (claudeLinkMatch) return claudeLinkMatch[0];
+
+  const genericAuthMatch = html.match(
+    /https?:\/\/[^\s"'<>]*(?:magic|login|verify|token=)[^\s"'<>]*/i
+  );
+  return genericAuthMatch ? genericAuthMatch[0] : null;
 }
 
 async function searchFolderForCode(client, folderName, cutoffTime, onlySixDigits) {
@@ -97,14 +125,18 @@ async function searchFolderForCode(client, folderName, cutoffTime, onlySixDigits
       if (msgDate && msgDate < cutoffTime) continue;
 
       const subject = msg.envelope?.subject || "";
+      const from = msg.envelope?.from?.[0]?.address || "Desconocido";
       const rawSource = msg.source ? msg.source.toString("utf8") : "";
-      const code = extractVerificationCode(subject, rawSource, onlySixDigits);
 
-      if (code) {
+      const code = extractVerificationCode(subject, rawSource, onlySixDigits);
+      const loginLink = extractClaudeLoginLink(from, subject, rawSource);
+
+      if (code || loginLink) {
         return {
-          code,
+          code: code || null,
+          loginLink: loginLink || null,
           subject,
-          from: msg.envelope?.from?.[0]?.address || "Desconocido",
+          from,
           date: msgDate,
         };
       }
@@ -199,6 +231,7 @@ app.get("/api/watch-code", async (req, res) => {
       if (found) {
         sendEvent("code", {
           code: found.code,
+          loginLink: found.loginLink,
           subject: found.subject,
           from: found.from,
         });
