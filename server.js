@@ -19,6 +19,8 @@ const ACCOUNTS = {
     process.env.BLIGE_PASS || process.env.PASS_BLIGE,
 };
 
+const LINK_ONLY_ACCOUNTS = new Set(["facundobservicios@gmail.com"]);
+
 function getRawDecodedHtml(rawSource) {
   const splitIndex = rawSource.indexOf("\r\n\r\n");
   let body = splitIndex !== -1 ? rawSource.slice(splitIndex + 4) : rawSource;
@@ -99,7 +101,7 @@ function extractClaudeLoginLink(fromAddress, subject, rawSource) {
   return genericAuthMatch ? genericAuthMatch[0] : null;
 }
 
-async function searchFolderForCode(client, folderName, cutoffTime) {
+async function searchFolderForCode(client, folderName, cutoffTime, linkOnly) {
   let lock;
   try {
     lock = await client.getMailboxLock(folderName);
@@ -131,12 +133,12 @@ async function searchFolderForCode(client, folderName, cutoffTime) {
       const from = msg.envelope?.from?.[0]?.address || "Desconocido";
       const rawSource = msg.source ? msg.source.toString("utf8") : "";
 
-      const code = extractVerificationCode(subject, rawSource);
       const loginLink = extractClaudeLoginLink(from, subject, rawSource);
+      const code = linkOnly ? null : extractVerificationCode(subject, rawSource);
 
-      if (code || loginLink) {
+      if (linkOnly ? loginLink : (code || loginLink)) {
         return {
-          code: code || null,
+          code: linkOnly ? null : (code || null),
           loginLink: loginLink || null,
           subject,
           from,
@@ -151,7 +153,7 @@ async function searchFolderForCode(client, folderName, cutoffTime) {
   }
 }
 
-async function checkRecentCode(email, appPassword, maxAgeMinutes = 30) {
+async function checkRecentCode(email, appPassword, maxAgeMinutes = 30, linkOnly = false) {
   const client = new ImapFlow({
     host: "imap.gmail.com",
     port: 993,
@@ -168,7 +170,7 @@ async function checkRecentCode(email, appPassword, maxAgeMinutes = 30) {
     let newestMatch = null;
 
     for (const folder of folders) {
-      const match = await searchFolderForCode(client, folder, cutoffTime);
+      const match = await searchFolderForCode(client, folder, cutoffTime, linkOnly);
       if (match && (!newestMatch || match.date > newestMatch.date)) {
         newestMatch = match;
       }
@@ -215,13 +217,17 @@ app.get("/api/watch-code", async (req, res) => {
     return res.end();
   }
 
+  const linkOnly = LINK_ONLY_ACCOUNTS.has(email);
+
   let closed = false;
   req.on("close", () => {
     closed = true;
   });
 
   sendEvent("status", {
-    message: `Revisando bandeja de ${email}...`,
+    message: linkOnly
+      ? `Buscando enlace de ingreso en ${email}...`
+      : `Revisando bandeja de ${email}...`,
   });
 
   const maxAttempts = 24;
@@ -229,9 +235,10 @@ app.get("/api/watch-code", async (req, res) => {
     if (closed) return;
 
     try {
-      const found = await checkRecentCode(email, appPassword, 30);
+      const found = await checkRecentCode(email, appPassword, 30, linkOnly);
       if (found) {
-        const safeCode = found.code && !isYearLike(found.code) ? found.code : null;
+        const safeCode =
+          linkOnly || !found.code || isYearLike(found.code) ? null : found.code;
         sendEvent("code", {
           code: safeCode,
           loginLink: found.loginLink,
@@ -255,7 +262,9 @@ app.get("/api/watch-code", async (req, res) => {
 
   if (!closed) {
     sendEvent("timeout", {
-      message: "No llegó ningún código en los últimos 2 minutos. Intentá de nuevo.",
+      message: linkOnly
+        ? "No llegó ningún enlace de ingreso en los últimos 2 minutos. Intentá de nuevo."
+        : "No llegó ningún código en los últimos 2 minutos. Intentá de nuevo.",
     });
     res.end();
   }
